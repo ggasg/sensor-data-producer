@@ -1,5 +1,7 @@
 # gaston's edits
 .python-version
+mqtt_certs/
+.DS_Store
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
