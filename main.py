@@ -1,48 +1,68 @@
-import sys
-from threading import Thread
-from smbus2 import SMBus
-import utils as u
-from bmp180 import Sensor
+import argparse
+import logging
+import math
+import signal
 import time
-import json
-from client_connect import MQTTClient
 
-def read_in_thread(mqtt, sensor, location, stop):
+from smbus2 import SMBus
+
+from bmp180 import Sensor
+from client_connect import MQTTClient
+from utils import get_location
+
+
+def positive_seconds(value):
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a number of seconds") from None
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("expected a finite, positive interval")
+    return seconds
+
+
+def publish_readings(sensor, mqtt, location, interval):
     while True:
-        payload = sensor.read_sensor_data()
-        payload['location'] = location
-        mqtt.publish_to_central(json.dumps(payload))
-        # Wait 5 seconds to allow input or finish current thread
-        time.sleep(5)
-        if stop():
-            print('Ok now leaving')
-            break
-    print('Thread signing off...')
+        started = time.monotonic()
+        reading = sensor.read_sensor_data()
+        reading["location"] = location
+        mqtt.publish_to_central(reading)
+        time.sleep(max(0, interval - (time.monotonic() - started)))
 
 
 def main():
-    stop_threads = False
-    bus = SMBus(1)
-    sensor = Sensor(bus)
-    # We get the location only at application startup time
-    location_info = u.get_location()
-    mqtt_client = MQTTClient()
-    process = Thread(target=read_in_thread, args=(mqtt_client, sensor, location_info, lambda: stop_threads))
-    try:
-        print('At any time, submit q to exit program, CTRL-C to abort')
-        process.start()
-        while True:
-            choice = input()
-            if choice.lower() == 'q':
-                stop_threads = True
-                process.join()
-                break
-    except KeyboardInterrupt:
-        print('Aborted')
-        sys.exit(1)
-    finally:
-        mqtt_client.client.disconnect()
-        mqtt_client.client.loop_stop()
+    parser = argparse.ArgumentParser(description="Publish BMP180 readings over MQTT.")
+    parser.add_argument(
+        "--interval",
+        type=positive_seconds,
+        default=2.0,
+        help="target seconds between readings (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--log-level",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"),
+        default="INFO",
+        help="minimum console log level (default: %(default)s)",
+    )
+    args = parser.parse_args()
+    logging.basicConfig(
+        level=args.log_level,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
 
-if __name__ == '__main__':
+    def request_stop(signum, frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, request_stop)
+    try:
+        with SMBus(1) as bus:
+            sensor = Sensor(bus)
+            location = get_location()
+            with MQTTClient() as mqtt:
+                publish_readings(sensor, mqtt, location, args.interval)
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
     main()

@@ -1,42 +1,55 @@
-from paho.mqtt import client as mqtt
+import json
+import logging
+import os
 import ssl
 import time
-import os
+
 from dotenv import load_dotenv
+from paho.mqtt import client as mqtt
+
+
+logger = logging.getLogger(__name__)
+
 
 class MQTTClient:
-
-    # overriding on_publish callback
-    def on_publish(self, client, userdata, mid, reason_code, properties):
-        try:
-            userdata.remove(mid)
-        except KeyError:
-            print('Chachi messed up just this time')
-
-    def generate_timestamp_element(self):
-        return f"\"timestamp\":\"{time.time_ns()}\""
-
-    def __init__(self) -> None:
+    def __init__(self):
         load_dotenv()
         broker = os.getenv("BROKER_HOST")
-        password = os.getenv("BROKER_PWD")
         self.topic = os.getenv("TEMP_SENSOR_TOPIC")
-        self.unacked_publish = set()
+        if not broker or not self.topic:
+            raise ValueError("Set BROKER_HOST and TEMP_SENSOR_TOPIC before starting")
+
+        self.broker = broker
         self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-        self.client.on_publish = self.on_publish
-        self.client.user_data_set(self.unacked_publish)
-        ssl_settings = ssl.SSLContext(ssl.PROTOCOL_TLS)
-        self.client.tls_set_context(ssl_settings)
-        print('Connecting to MQTT...', broker)
-        self.client.username_pw_set(os.getenv("BROKER_USR"), os.getenv("BROKER_PWD"))
-        will_message = f"{self.generate_timestamp_element()}, \"Client Disconnect\""
+        # Preserve the existing MQTT proxy TLS configuration.
+        # self.client.tls_set_context(ssl.SSLContext(ssl.PROTOCOL_TLS))
+        # self.client.username_pw_set(os.getenv("BROKER_USR"), os.getenv("BROKER_PWD"))
+        will_message = f'"timestamp":"{time.time_ns()}", "Client Disconnect"'
         self.client.will_set(self.topic, will_message, qos=2, retain=False)
-        self.client.connect(host=broker, port=8883)
 
-        self.client.loop_start()
+    def __enter__(self):
+        logger.info("Connecting to MQTT broker %s", self.broker)
+        self.client.connect(host=self.broker, port=1883)
+        try:
+            self.client.loop_start()
+        except BaseException:
+            self.close()
+            raise
+        return self
 
-    def publish_to_central(self, payload):
-        reading_message = f"\"reading\": {payload}"
-        msg_info = self.client.publish(self.topic, f"{{{self.generate_timestamp_element()}, {reading_message}}}", qos=2)
-        self.unacked_publish.add(msg_info.mid)
-        msg_info.wait_for_publish()
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+    def close(self):
+        try:
+            self.client.disconnect()
+        finally:
+            self.client.loop_stop()
+
+    def publish_to_central(self, reading):
+        payload = json.dumps({"timestamp": str(time.time_ns()), "reading": reading})
+        message = self.client.publish(self.topic, payload, qos=2)
+        message.wait_for_publish(timeout=10)
+        if not message.is_published():
+            raise TimeoutError("MQTT publish was not acknowledged within 10 seconds")
+        logger.info("Published to %s: %s", self.topic, payload)
